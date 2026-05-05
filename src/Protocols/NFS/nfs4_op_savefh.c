@@ -42,6 +42,7 @@
 #include "nfs_file_handle.h"
 #include "export_mgr.h"
 #include "pnfs_utils.h"
+#include "nfs_creds.h"
 
 #include "gsh_lttng/gsh_lttng.h"
 #if defined(USE_LTTNG) && !defined(LTTNG_PARSING)
@@ -69,6 +70,10 @@ void set_saved_entry(compound_data_t *data, struct fsal_obj_handle *obj)
 		save_op_context_export_and_set_export(&saved,
 						      data->saved_export);
 		op_ctx->export_perms = data->saved_export_perms;
+		(void)export_idmap_list_deep_copy(&op_ctx->export_uid_idmap,
+						  &data->saved_export_uid_idmap);
+		(void)export_idmap_list_deep_copy(&op_ctx->export_gid_idmap,
+						  &data->saved_export_gid_idmap);
 		restore_op_ctx = true;
 	}
 
@@ -188,11 +193,18 @@ enum nfs_req_result nfs4_op_savefh(struct nfs_argop4 *op, compound_data_t *data,
 	if (data->saved_pnfs_ds != NULL)
 		pnfs_ds_put(data->saved_pnfs_ds);
 
+	export_idmap_list_cleanup(&data->saved_export_uid_idmap);
+	export_idmap_list_cleanup(&data->saved_export_gid_idmap);
+
 	/* Save the export information (reference already taken above) and
 	 * the pnfs_ds (if any, otherwise clear it, reference taken below).
 	 */
 	data->saved_export = op_ctx->ctx_export;
 	data->saved_export_perms = op_ctx->export_perms;
+	(void)export_idmap_list_deep_copy(&data->saved_export_uid_idmap,
+					  &op_ctx->export_uid_idmap);
+	(void)export_idmap_list_deep_copy(&data->saved_export_gid_idmap,
+					  &op_ctx->export_gid_idmap);
 	data->saved_pnfs_ds = op_ctx->ctx_pnfs_ds;
 
 	/* If ctx_pnfs_ds is present, take a ref and save it. */

@@ -494,6 +494,8 @@ struct req_op_context {
 	struct gsh_refstr *ctx_pseudopath; /*< current pseudopath */
 	struct fsal_export *fsal_export; /*< current fsal export */
 	struct export_perms export_perms; /*< Effective export perms */
+	struct export_idmap_list export_uid_idmap; /*< Effective UID idmap */
+	struct export_idmap_list export_gid_idmap; /*< Effective GID idmap */
 	struct timespec start_time; /*< start time of this op/request */
 	void *fsal_private; /*< private for FSAL use */
 	void *proto_private; /*< private for protocol layer use */
@@ -527,6 +529,8 @@ struct saved_export_context {
 	struct fsal_module *saved_fsal_module;
 	struct fsal_pnfs_ds *saved_pnfs_ds; /*< saved pNFS DS */
 	struct export_perms saved_export_perms;
+	struct export_idmap_list saved_export_uid_idmap;
+	struct export_idmap_list saved_export_gid_idmap;
 };
 
 /* Anything using these expects a valid op context and a valid op context

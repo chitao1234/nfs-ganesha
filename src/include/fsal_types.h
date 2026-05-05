@@ -89,6 +89,21 @@ struct user_cred {
 	gid_t *caller_garray;
 };
 
+enum export_idmap_kind {
+	EXPORT_IDMAP_UID = 0,
+	EXPORT_IDMAP_GID = 1,
+};
+
+struct export_idmap_pair {
+	uint32_t server;
+	uint32_t client;
+};
+
+struct export_idmap_list {
+	uint32_t count;
+	struct export_idmap_pair *pairs;
+};
+
 struct export_perms {
 	/** root uid when no root access is available uid when access is
 	 *  available but all users are being squashed.

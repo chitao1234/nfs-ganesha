@@ -42,6 +42,7 @@
 #include "nfs4_acls.h"
 #include "idmapper.h"
 #include "export_mgr.h"
+#include "nfs_creds.h"
 
 /* Define mapping of NFS4 who name and type. */
 static struct {
@@ -61,6 +62,16 @@ static struct {
 		.type = FSAL_ACE_SPECIAL_EVERYONE,
 	},
 };
+
+static bool xdr_encode_nfs4_numeric_principal(XDR *xdr, uint32_t id)
+{
+	char namebuf[11];
+	char *name = namebuf;
+	unsigned int len;
+
+	len = snprintf(namebuf, sizeof(namebuf), "%" PRIu32, id);
+	return inline_xdr_bytes(xdr, &name, &len, UINT32_MAX);
+}
 
 #ifdef _USE_NFS3
 /**
@@ -800,10 +811,21 @@ static fattr_xdr_result encode_acl(XDR *xdr, struct xdr_attrs_args *args)
 				return FATTR_XDR_FAILED;
 		} else if (IS_FSAL_ACE_GROUP_ID(*ace)) {
 			/* Encode group name. */
-			if (!xdr_encode_nfs4_group(xdr, ace->who.gid))
+			gid_t gid = export_idmap_gid(ace->who.gid, true);
+
+			if (gid != ace->who.gid) {
+				if (!xdr_encode_nfs4_numeric_principal(xdr, gid))
+					return FATTR_XDR_FAILED;
+			} else if (!xdr_encode_nfs4_group(xdr, gid)) {
 				return FATTR_XDR_FAILED;
+			}
 		} else {
-			if (!xdr_encode_nfs4_owner(xdr, ace->who.uid)) {
+			uid_t uid = export_idmap_uid(ace->who.uid, true);
+
+			if (uid != ace->who.uid) {
+				if (!xdr_encode_nfs4_numeric_principal(xdr, uid))
+					return FATTR_XDR_FAILED;
+			} else if (!xdr_encode_nfs4_owner(xdr, uid)) {
 				return FATTR_XDR_FAILED;
 			}
 		}
@@ -886,6 +908,9 @@ static fattr_xdr_result decode_acl(XDR *xdr, struct xdr_attrs_args *args)
 					      get_anonymous_gid()))
 					goto baderr;
 
+				ace->who.gid =
+					export_idmap_gid(ace->who.gid, false);
+
 				LogFullDebug(COMPONENT_NFS_V4,
 					     "ACE who.gid = 0x%x",
 					     ace->who.gid);
@@ -897,6 +922,9 @@ static fattr_xdr_result decode_acl(XDR *xdr, struct xdr_attrs_args *args)
 				if (!name2uid(&uname, &ace->who.uid,
 					      get_anonymous_uid()))
 					goto baderr;
+
+				ace->who.uid =
+					export_idmap_uid(ace->who.uid, false);
 
 				LogFullDebug(COMPONENT_NFS_V4,
 					     "ACE who.uid = 0x%x",
@@ -1651,7 +1679,14 @@ static fattr_xdr_result decode_numlinks(XDR *xdr, struct xdr_attrs_args *args)
 
 static fattr_xdr_result encode_owner(XDR *xdr, struct xdr_attrs_args *args)
 {
-	return xdr_encode_nfs4_owner(xdr, args->attrs->owner)
+	uid_t uid = export_idmap_uid(args->attrs->owner, true);
+
+	if (uid != args->attrs->owner)
+		return xdr_encode_nfs4_numeric_principal(xdr, uid)
+			       ? FATTR_XDR_SUCCESS
+			       : FATTR_XDR_FAILED;
+
+	return xdr_encode_nfs4_owner(xdr, uid)
 		       ? FATTR_XDR_SUCCESS
 		       : FATTR_XDR_FAILED;
 }
@@ -1691,7 +1726,7 @@ static fattr_xdr_result decode_owner(XDR *xdr, struct xdr_attrs_args *args)
 	}
 
 	xdr_setpos(xdr, newpos);
-	args->attrs->owner = uid;
+	args->attrs->owner = export_idmap_uid(uid, false);
 	return FATTR_XDR_SUCCESS;
 }
 
@@ -1701,7 +1736,14 @@ static fattr_xdr_result decode_owner(XDR *xdr, struct xdr_attrs_args *args)
 
 static fattr_xdr_result encode_group(XDR *xdr, struct xdr_attrs_args *args)
 {
-	return xdr_encode_nfs4_group(xdr, args->attrs->group)
+	gid_t gid = export_idmap_gid(args->attrs->group, true);
+
+	if (gid != args->attrs->group)
+		return xdr_encode_nfs4_numeric_principal(xdr, gid)
+			       ? FATTR_XDR_SUCCESS
+			       : FATTR_XDR_FAILED;
+
+	return xdr_encode_nfs4_group(xdr, gid)
 		       ? FATTR_XDR_SUCCESS
 		       : FATTR_XDR_FAILED;
 }
@@ -1741,7 +1783,7 @@ static fattr_xdr_result decode_group(XDR *xdr, struct xdr_attrs_args *args)
 	}
 
 	xdr_setpos(xdr, newpos);
-	args->attrs->group = gid;
+	args->attrs->group = export_idmap_gid(gid, false);
 	return FATTR_XDR_SUCCESS;
 }
 
@@ -4163,14 +4205,16 @@ bool nfs3_Sattr_To_FSALattr(struct fsal_attrlist *FSAL_attr, sattr3 *sattr)
 	if (sattr->uid.set_it) {
 		LogFullDebug(COMPONENT_NFSPROTO, "uid = %d",
 			     sattr->uid.set_uid3_u.uid);
-		FSAL_attr->owner = sattr->uid.set_uid3_u.uid;
+		FSAL_attr->owner = export_idmap_uid(
+			sattr->uid.set_uid3_u.uid, false);
 		FSAL_attr->valid_mask |= ATTR_OWNER;
 	}
 
 	if (sattr->gid.set_it) {
 		LogFullDebug(COMPONENT_NFSPROTO, "gid = %d",
 			     sattr->gid.set_gid3_u.gid);
-		FSAL_attr->group = sattr->gid.set_gid3_u.gid;
+		FSAL_attr->group = export_idmap_gid(
+			sattr->gid.set_gid3_u.gid, false);
 		FSAL_attr->valid_mask |= ATTR_GROUP;
 	}
 

@@ -38,6 +38,7 @@
 #include "nfs_dupreq.h"
 #include "config_parsing.h"
 #include "common_utils.h"
+#include "nfs_creds.h"
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -300,6 +301,35 @@ static int StrExportOptions(struct display_buffer *dspbuf,
 	return b_left;
 }
 
+static int StrExportIdMapList(struct display_buffer *dspbuf, const char *label,
+			      const struct export_idmap_list *list)
+{
+	int b_left;
+	uint32_t i;
+
+	b_left = display_printf(dspbuf, "%s=", label);
+	if (b_left <= 0)
+		return b_left;
+
+	if (list->count == 0)
+		return display_cat(dspbuf, "none");
+
+	for (i = 0; i < list->count; i++) {
+		if (i != 0) {
+			b_left = display_cat(dspbuf, ";");
+			if (b_left <= 0)
+				return b_left;
+		}
+
+		b_left = display_printf(dspbuf, "%u->%u", list->pairs[i].server,
+					list->pairs[i].client);
+		if (b_left <= 0)
+			return b_left;
+	}
+
+	return b_left;
+}
+
 void LogExportClientListEntry(log_levels_t level, int line, const char *func,
 			      const char *tag,
 			      struct exportlist_client_entry *entry)
@@ -334,6 +364,18 @@ void LogExportClientListEntry(log_levels_t level, int line, const char *func,
 
 	if (b_left > 0)
 		b_left = StrExportOptions(&dspbuf, &entry->client_perms);
+
+	if (b_left > 0)
+		b_left = display_cat(&dspbuf, ", ");
+
+	if (b_left > 0)
+		b_left = StrExportIdMapList(&dspbuf, "uidmap", &entry->uid_idmap);
+
+	if (b_left > 0)
+		b_left = display_cat(&dspbuf, ", ");
+
+	if (b_left > 0)
+		b_left = StrExportIdMapList(&dspbuf, "gidmap", &entry->gid_idmap);
 
 	if (b_left > 0)
 		b_left = display_cat(&dspbuf, ")");
@@ -376,7 +418,70 @@ void FreeExportClient(struct base_client_entry *client)
 	expclient = container_of(client, struct exportlist_client_entry,
 				 client_entry);
 
+	export_idmap_list_cleanup(&expclient->uid_idmap);
+	export_idmap_list_cleanup(&expclient->gid_idmap);
 	gsh_free(expclient);
+}
+
+static int validate_export_idmapping(const char *scope,
+				     struct export_idmap_list *uid_idmap,
+				     struct export_idmap_list *gid_idmap,
+				     struct config_error_type *err_type);
+
+struct export_idmap_block {
+	uint32_t server;
+	uint32_t client;
+};
+
+static void *export_idmap_block_init(void *link_mem, void *self_struct)
+{
+	assert(link_mem != NULL || self_struct != NULL);
+
+	if (link_mem == NULL) {
+		return self_struct;
+	} else if (self_struct == NULL) {
+		return gsh_calloc(1, sizeof(struct export_idmap_block));
+	}
+
+	gsh_free(self_struct);
+	return NULL;
+}
+
+static int export_idmap_block_commit_common(struct export_idmap_list *list,
+					    const char *kind_name,
+					    struct export_idmap_block *block,
+					    struct config_error_type *err_type)
+{
+	if (!export_idmap_list_append(list, block->server, block->client)) {
+		LogCrit(COMPONENT_CONFIG,
+			"Failed to append %s idmap entry %u->%u",
+			kind_name, block->server, block->client);
+		err_type->resource = true;
+		err_type->errors++;
+		return 1;
+	}
+
+	return 0;
+}
+
+static int export_uid_idmap_block_commit(void *node, void *link_mem,
+					 void *self_struct,
+					 struct config_error_type *err_type)
+{
+	(void)node;
+
+	return export_idmap_block_commit_common(
+		link_mem, "uid", self_struct, err_type);
+}
+
+static int export_gid_idmap_block_commit(void *node, void *link_mem,
+					 void *self_struct,
+					 struct config_error_type *err_type)
+{
+	(void)node;
+
+	return export_idmap_block_commit_common(
+		link_mem, "gid", self_struct, err_type);
 }
 
 /**
@@ -652,6 +757,9 @@ static int client_commit(void *node, void *link_mem, void *self_struct,
 	cli = &expcli->client_entry;
 
 	assert(cli->type == PROTO_CLIENT);
+
+	errcnt += validate_export_idmapping("Client", &expcli->uid_idmap,
+					      &expcli->gid_idmap, err_type);
 
 	if (glist_empty(&cli->cle_list)) {
 		LogCrit(COMPONENT_CONFIG, "No clients specified");
@@ -971,6 +1079,8 @@ static void *export_init(void *link_mem, void *self_struct)
 		return export;
 	} else { /* free resources case */
 		export = self_struct;
+		export_idmap_list_cleanup(&export->uid_idmap);
+		export_idmap_list_cleanup(&export->gid_idmap);
 		/* As part of create_export(), FSAL shall take
 		 * reference to the export if it supports pNFS.
 		 */
@@ -1313,6 +1423,12 @@ static int export_commit_common(void *node, void *link_mem, void *self_struct,
 	uint32_t options = export_check_options(export);
 
 	LogFullDebug(COMPONENT_EXPORT, "Processing %p", export);
+
+	errcnt += validate_export_idmapping(
+		export->export_id == 0 ? "PSEUDOFS" : "EXPORT",
+		&export->uid_idmap, &export->gid_idmap, err_type);
+	if (errcnt != 0)
+		return errcnt;
 
 	/* Validate the pseudo path if present is an absolute path. */
 	if (!valid_pseudopath(export->cfg_pseudopath)) {
@@ -1977,7 +2093,10 @@ static void *export_defaults_init(void *link_mem, void *self_struct)
 	} else if (self_struct == NULL) {
 		return &export_opt_cfg;
 	} else { /* free resources case */
+		export_idmap_list_cleanup(&export_opt_cfg.uid_idmap);
+		export_idmap_list_cleanup(&export_opt_cfg.gid_idmap);
 		FreeClientList(&export_opt_cfg.clients, FreeExportClient);
+		glist_init(&export_opt_cfg.clients);
 		return NULL;
 	}
 }
@@ -1994,6 +2113,13 @@ static int export_defaults_commit(void *node, void *link_mem, void *self_struct,
 {
 	char perms[1024] = "\0";
 	struct display_buffer dspbuf = { sizeof(perms), perms, perms };
+	int errcnt;
+
+	errcnt = validate_export_idmapping("EXPORT_DEFAULTS",
+					 &export_opt_cfg.uid_idmap,
+					 &export_opt_cfg.gid_idmap, err_type);
+	if (errcnt != 0)
+		return errcnt;
 
 	(void)StrExportOptions(&dspbuf, &export_opt_cfg.conf);
 
@@ -2002,6 +2128,12 @@ static int export_defaults_commit(void *node, void *link_mem, void *self_struct,
 	/* Update under lock. */
 	PTHREAD_RWLOCK_wrlock(&export_opt_lock);
 	export_opt.conf = export_opt_cfg.conf;
+	export_idmap_list_cleanup(&export_opt.uid_idmap);
+	export_idmap_list_cleanup(&export_opt.gid_idmap);
+	(void)export_idmap_list_deep_copy(&export_opt.uid_idmap,
+					  &export_opt_cfg.uid_idmap);
+	(void)export_idmap_list_deep_copy(&export_opt.gid_idmap,
+					  &export_opt_cfg.gid_idmap);
 
 	/* Swap the client list from export_opt_cfg export and export_opt. */
 	LogFullDebug(COMPONENT_EXPORT,
@@ -2156,6 +2288,28 @@ static struct config_item_list read_access_check_policy_type[] = {
 	CONFIG_LIST_TOK("all", READ_ACCESS_CHECK_POLICY_ALL), CONFIG_LIST_EOL
 };
 
+static struct config_item export_idmap_block_params[] = {
+	CONF_MAND_UI32("Server", 0, UINT32_MAX, 0, export_idmap_block, server),
+	CONF_MAND_UI32("Client", 0, UINT32_MAX, 0, export_idmap_block, client),
+	CONFIG_EOL
+};
+
+static int validate_export_idmapping(const char *scope,
+				     struct export_idmap_list *uid_idmap,
+				     struct export_idmap_list *gid_idmap,
+				     struct config_error_type *err_type)
+{
+	int errcnt = 0;
+
+	if (!export_idmap_list_validate(scope, "uid", uid_idmap, err_type))
+		errcnt++;
+
+	if (!export_idmap_list_validate(scope, "gid", gid_idmap, err_type))
+		errcnt++;
+
+	return errcnt;
+}
+
 /* Note: Access_Type defaults to None on purpose */
 /* Note: Protocols will now pick up from NFS Core Param */
 #define CONF_EXPORT_PERMS(_struct_, _perms_)                                   \
@@ -2241,6 +2395,10 @@ static void export_client_filler(struct base_client_entry *client,
 			      client_entry);
 
 	expcli->client_perms = proto_expcli->client_perms;
+	(void)export_idmap_list_deep_copy(&expcli->uid_idmap,
+					  &proto_expcli->uid_idmap);
+	(void)export_idmap_list_deep_copy(&expcli->gid_idmap,
+					  &proto_expcli->gid_idmap);
 	expcli->ha_proxy_protocol_type = proto_expcli->ha_proxy_protocol_type;
 
 	LogMidDebug_ExportClientListEntry("", expcli);
@@ -2309,6 +2467,18 @@ static struct config_item_list export_client_ha_proxy_protocol[] = {
 
 static struct config_item client_params[] = {
 	CONF_EXPORT_PERMS(exportlist_client_entry, client_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct exportlist_client_entry, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct exportlist_client_entry, gid_idmap) },
 	CONF_ITEM_TOKEN("HA_Proxy_Protocol", CLIENT_ENTRY_HA_PROXY_PROTOCOL_ANY,
 			export_client_ha_proxy_protocol,
 			exportlist_client_entry, ha_proxy_protocol_type),
@@ -2327,6 +2497,18 @@ static struct config_item client_params[] = {
 
 static struct config_item pseudo_fs_client_params[] = {
 	CONF_PSEUDOFS_PERMS(exportlist_client_entry, client_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct exportlist_client_entry, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct exportlist_client_entry, gid_idmap) },
 	CONF_ITEM_TOKEN("HA_Proxy_Protocol", CLIENT_ENTRY_HA_PROXY_PROTOCOL_ANY,
 			export_client_ha_proxy_protocol,
 			exportlist_client_entry, ha_proxy_protocol_type),
@@ -2343,6 +2525,18 @@ static struct config_item pseudo_fs_client_params[] = {
 
 static struct config_item export_defaults_params[] = {
 	CONF_EXPORT_PERMS(global_export_perms, conf),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct global_export_perms, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct global_export_perms, gid_idmap) },
 	CONF_ITEM_I32_SET("Attr_Expiration_Time", -1, INT32_MAX,
 			  EXPORT_DEFAULT_CACHE_EXPIRY, global_export_perms,
 			  conf.expire_time_attr, EXPORT_OPTION_EXPIRE_SET,
@@ -2426,6 +2620,18 @@ static struct config_item fsal_params[] = {
 static struct config_item export_params[] = {
 	CONF_EXPORT_PARAMS(gsh_export),
 	CONF_EXPORT_PERMS(gsh_export, export_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, gid_idmap) },
 	CONF_ITEM_I32_SET("Attr_Expiration_Time", -1, INT32_MAX,
 			  EXPORT_DEFAULT_CACHE_EXPIRY, gsh_export,
 			  export_perms.expire_time_attr,
@@ -2453,6 +2659,18 @@ static struct config_item export_params[] = {
 static struct config_item export_update_params[] = {
 	CONF_EXPORT_PARAMS(gsh_export),
 	CONF_EXPORT_PERMS(gsh_export, export_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, gid_idmap) },
 	CONF_ITEM_I32_SET("Attr_Expiration_Time", -1, INT32_MAX,
 			  EXPORT_DEFAULT_CACHE_EXPIRY, gsh_export,
 			  export_perms.expire_time_attr,
@@ -2573,6 +2791,18 @@ static void *pseudofs_init(void *link_mem, void *self_struct)
 static struct config_item pseudofs_params[] = {
 	CONF_PSEUDOFS_PARAMS(gsh_export),
 	CONF_PSEUDOFS_PERMS(gsh_export, export_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, gid_idmap) },
 
 #ifdef ENABLE_QOS
 	CONF_ITEM_BLOCK("QOS_BLOCK", qos_block_params, qos_block_init,
@@ -2596,6 +2826,18 @@ static struct config_item pseudofs_params[] = {
 static struct config_item pseudofs_update_params[] = {
 	CONF_PSEUDOFS_PARAMS(gsh_export),
 	CONF_PSEUDOFS_PERMS(gsh_export, export_perms),
+	{ .name = "IdMap_UID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_uid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, uid_idmap) },
+	{ .name = "IdMap_GID",
+	  .type = CONFIG_BLOCK,
+	  .u.blk.init = export_idmap_block_init,
+	  .u.blk.params = export_idmap_block_params,
+	  .u.blk.commit = export_gid_idmap_block_commit,
+	  .off = offsetof(struct gsh_export, gid_idmap) },
 
 #ifdef ENABLE_QOS
 	CONF_ITEM_BLOCK("QOS_BLOCK", qos_block_params, qos_block_init,
@@ -2907,6 +3149,11 @@ int ReadExports(config_file_t in_config, struct config_error_type *err_type)
 	if (NFS_options & CORE_OPTION_9P)
 		export_opt.def.options |= EXPORT_OPTION_9P;
 
+	export_idmap_list_cleanup(&export_opt_cfg.uid_idmap);
+	export_idmap_list_cleanup(&export_opt_cfg.gid_idmap);
+	FreeClientList(&export_opt_cfg.clients, FreeExportClient);
+	glist_init(&export_opt_cfg.clients);
+
 	rc = load_config_from_parse(in_config, &export_defaults_param,
 				    &export_opt_cfg, false, err_type);
 	if (rc < 0) {
@@ -2972,6 +3219,11 @@ int reread_exports(config_file_t in_config, struct config_error_type *err_type)
 
 	LogDebug(COMPONENT_EXPORT, "Exports before update");
 	log_all_exports(NIV_DEBUG, __LINE__, __func__);
+
+	export_idmap_list_cleanup(&export_opt_cfg.uid_idmap);
+	export_idmap_list_cleanup(&export_opt_cfg.gid_idmap);
+	FreeClientList(&export_opt_cfg.clients, FreeExportClient);
+	glist_init(&export_opt_cfg.clients);
 
 	rc = load_config_from_parse(in_config, &export_defaults_param,
 				    &export_opt_cfg, false, err_type);
@@ -3655,6 +3907,8 @@ void export_check_access(void)
 	 * anonymous_gid will get set farther down.
 	 */
 	memset(&op_ctx->export_perms, 0, sizeof(op_ctx->export_perms));
+	export_idmap_list_cleanup(&op_ctx->export_uid_idmap);
+	export_idmap_list_cleanup(&op_ctx->export_gid_idmap);
 
 	if (op_ctx->ctx_export != NULL) {
 		/* Take lock */
@@ -3780,6 +4034,24 @@ no_export:
 
 	op_ctx->export_perms.set |= export_opt.def.set;
 
+	export_idmap_list_assign_effective(
+		&op_ctx->export_uid_idmap,
+		expclient != NULL ? &expclient->uid_idmap : NULL,
+		op_ctx->ctx_export != NULL ? &op_ctx->ctx_export->uid_idmap :
+					     &export_opt.uid_idmap);
+	if (op_ctx->export_uid_idmap.count == 0)
+		(void)export_idmap_list_deep_copy(&op_ctx->export_uid_idmap,
+						  &export_opt.uid_idmap);
+
+	export_idmap_list_assign_effective(
+		&op_ctx->export_gid_idmap,
+		expclient != NULL ? &expclient->gid_idmap : NULL,
+		op_ctx->ctx_export != NULL ? &op_ctx->ctx_export->gid_idmap :
+					     &export_opt.gid_idmap);
+	if (op_ctx->export_gid_idmap.count == 0)
+		(void)export_idmap_list_deep_copy(&op_ctx->export_gid_idmap,
+						  &export_opt.gid_idmap);
+
 	if (isMidDebug(COMPONENT_EXPORT)) {
 		char perms[1024] = "\0";
 		struct display_buffer dspbuf = { sizeof(perms), perms, perms };
@@ -3790,6 +4062,16 @@ no_export:
 			LogMidDebug(COMPONENT_EXPORT, "CLIENT          (%s)",
 				    perms);
 			display_reset_buffer(&dspbuf);
+			(void)StrExportIdMapList(&dspbuf, "uidmap",
+						 &expclient->uid_idmap);
+			LogMidDebug(COMPONENT_EXPORT, "CLIENT UIDMAP   (%s)",
+				    perms);
+			display_reset_buffer(&dspbuf);
+			(void)StrExportIdMapList(&dspbuf, "gidmap",
+						 &expclient->gid_idmap);
+			LogMidDebug(COMPONENT_EXPORT, "CLIENT GIDMAP   (%s)",
+				    perms);
+			display_reset_buffer(&dspbuf);
 		}
 
 		if (op_ctx->ctx_export != NULL) {
@@ -3798,10 +4080,26 @@ no_export:
 			LogMidDebug(COMPONENT_EXPORT, "EXPORT          (%s)",
 				    perms);
 			display_reset_buffer(&dspbuf);
+			(void)StrExportIdMapList(&dspbuf, "uidmap",
+						 &op_ctx->ctx_export->uid_idmap);
+			LogMidDebug(COMPONENT_EXPORT, "EXPORT UIDMAP   (%s)",
+				    perms);
+			display_reset_buffer(&dspbuf);
+			(void)StrExportIdMapList(&dspbuf, "gidmap",
+						 &op_ctx->ctx_export->gid_idmap);
+			LogMidDebug(COMPONENT_EXPORT, "EXPORT GIDMAP   (%s)",
+				    perms);
+			display_reset_buffer(&dspbuf);
 		}
 
 		(void)StrExportOptions(&dspbuf, &export_opt.conf);
 		LogMidDebug(COMPONENT_EXPORT, "EXPORT_DEFAULTS (%s)", perms);
+		display_reset_buffer(&dspbuf);
+		(void)StrExportIdMapList(&dspbuf, "uidmap", &export_opt.uid_idmap);
+		LogMidDebug(COMPONENT_EXPORT, "DEFAULT UIDMAP  (%s)", perms);
+		display_reset_buffer(&dspbuf);
+		(void)StrExportIdMapList(&dspbuf, "gidmap", &export_opt.gid_idmap);
+		LogMidDebug(COMPONENT_EXPORT, "DEFAULT GIDMAP  (%s)", perms);
 		display_reset_buffer(&dspbuf);
 
 		(void)StrExportOptions(&dspbuf, &export_opt.def);
@@ -3810,6 +4108,14 @@ no_export:
 
 		(void)StrExportOptions(&dspbuf, &op_ctx->export_perms);
 		LogMidDebug(COMPONENT_EXPORT, "Final options   (%s)", perms);
+		display_reset_buffer(&dspbuf);
+		(void)StrExportIdMapList(&dspbuf, "uidmap",
+					 &op_ctx->export_uid_idmap);
+		LogMidDebug(COMPONENT_EXPORT, "Final UIDMAP    (%s)", perms);
+		display_reset_buffer(&dspbuf);
+		(void)StrExportIdMapList(&dspbuf, "gidmap",
+					 &op_ctx->export_gid_idmap);
+		LogMidDebug(COMPONENT_EXPORT, "Final GIDMAP    (%s)", perms);
 	}
 
 	PTHREAD_RWLOCK_unlock(&export_opt_lock);

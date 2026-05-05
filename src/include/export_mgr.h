@@ -209,6 +209,10 @@ struct gsh_export {
 	pthread_rwlock_t exp_lock;
 	/** CFG: available mount options - update protected by lock */
 	struct export_perms export_perms;
+	/** CFG: Server/client UID remapping table for this export. */
+	struct export_idmap_list uid_idmap;
+	/** CFG: Server/client GID remapping table for this export. */
+	struct export_idmap_list gid_idmap;
 	/** The last time the export stats were updated */
 	struct timespec last_update;
 	/** CFG: Export non-permission options - atomic changeable option */

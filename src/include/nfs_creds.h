@@ -43,10 +43,31 @@
 #include "fsal_types.h"
 #include "sal_data.h"
 
+struct config_error_type;
+
 void init_credentials(void);
 void clean_credentials(void);
 
+void export_idmap_list_cleanup(struct export_idmap_list *list);
+bool export_idmap_list_append(struct export_idmap_list *list, uint32_t server,
+			      uint32_t client);
+bool export_idmap_list_deep_copy(struct export_idmap_list *dest,
+				 const struct export_idmap_list *src);
+bool export_idmap_lists_equal(const struct export_idmap_list *left,
+			      const struct export_idmap_list *right);
+bool export_idmap_list_validate(const char *scope, const char *kind_name,
+				const struct export_idmap_list *list,
+				struct config_error_type *err_type);
+void export_idmap_list_assign_effective(
+	struct export_idmap_list *effective,
+	const struct export_idmap_list *override,
+	const struct export_idmap_list *base);
+
 void squash_setattr(struct fsal_attrlist *attr);
+void apply_export_idmapping_to_creds(struct user_cred *creds);
+void apply_export_idmapping_to_attrs(struct fsal_attrlist *attrs, bool to_client);
+uid_t export_idmap_uid(uid_t uid, bool to_client);
+gid_t export_idmap_gid(gid_t gid, bool to_client);
 
 nfsstat4 nfs_req_creds(struct svc_req *req);
 

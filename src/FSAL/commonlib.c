@@ -71,6 +71,7 @@
 #include "pnfs_utils.h"
 #include "atomic_utils.h"
 #include "sys_resource.h"
+#include "nfs_creds.h"
 #ifdef USE_DBUS
 #include "gsh_dbus.h"
 #endif
@@ -3583,6 +3584,8 @@ void set_op_context_pnfs_ds(struct fsal_pnfs_ds *pds)
  */
 static void save_op_context_export(struct saved_export_context *saved)
 {
+	export_idmap_list_cleanup(&saved->saved_export_uid_idmap);
+	export_idmap_list_cleanup(&saved->saved_export_gid_idmap);
 	saved->saved_export = op_ctx->ctx_export;
 	saved->saved_fullpath = op_ctx->ctx_fullpath;
 	saved->saved_pseudopath = op_ctx->ctx_pseudopath;
@@ -3590,6 +3593,10 @@ static void save_op_context_export(struct saved_export_context *saved)
 	saved->saved_fsal_module = op_ctx->fsal_module;
 	saved->saved_pnfs_ds = op_ctx->ctx_pnfs_ds;
 	saved->saved_export_perms = op_ctx->export_perms;
+	(void)export_idmap_list_deep_copy(&saved->saved_export_uid_idmap,
+					  &op_ctx->export_uid_idmap);
+	(void)export_idmap_list_deep_copy(&saved->saved_export_gid_idmap,
+					  &op_ctx->export_gid_idmap);
 }
 
 /**
@@ -3652,6 +3659,14 @@ void restore_op_context_export(struct saved_export_context *saved)
 	op_ctx->fsal_module = saved->saved_fsal_module;
 	op_ctx->ctx_pnfs_ds = saved->saved_pnfs_ds;
 	op_ctx->export_perms = saved->saved_export_perms;
+	export_idmap_list_cleanup(&op_ctx->export_uid_idmap);
+	export_idmap_list_cleanup(&op_ctx->export_gid_idmap);
+	op_ctx->export_uid_idmap = saved->saved_export_uid_idmap;
+	op_ctx->export_gid_idmap = saved->saved_export_gid_idmap;
+	saved->saved_export_uid_idmap.pairs = NULL;
+	saved->saved_export_uid_idmap.count = 0;
+	saved->saved_export_gid_idmap.pairs = NULL;
+	saved->saved_export_gid_idmap.count = 0;
 }
 
 /**
@@ -3678,6 +3693,9 @@ void discard_op_context_export(struct saved_export_context *saved)
 
 	if (saved->saved_pseudopath != NULL)
 		gsh_refstr_put(saved->saved_pseudopath);
+
+	export_idmap_list_cleanup(&saved->saved_export_uid_idmap);
+	export_idmap_list_cleanup(&saved->saved_export_gid_idmap);
 }
 
 /**
@@ -3730,6 +3748,8 @@ void init_op_context(struct req_op_context *ctx, struct gsh_export *exp,
 
 	ctx->export_perms.set = root_op_export_set;
 	ctx->export_perms.options = root_op_export_options;
+	export_idmap_list_cleanup(&ctx->export_uid_idmap);
+	export_idmap_list_cleanup(&ctx->export_gid_idmap);
 	ctx->op_id = atomic_postadd_uint32_t(&op_id, 1);
 	ctx->flags.pseudo_fsal_internal_lookup = false;
 }
@@ -3763,6 +3783,8 @@ void release_op_context(void)
 	 */
 	op_ctx->ctx_fullpath = NULL;
 	op_ctx->ctx_pseudopath = NULL;
+	export_idmap_list_cleanup(&cur_ctx->export_uid_idmap);
+	export_idmap_list_cleanup(&cur_ctx->export_gid_idmap);
 
 	/* And restore the saved op_ctx */
 	op_ctx = op_ctx->saved_op_ctx;

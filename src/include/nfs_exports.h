@@ -64,6 +64,8 @@
 struct global_export_perms {
 	struct export_perms def;
 	struct export_perms conf;
+	struct export_idmap_list uid_idmap;
+	struct export_idmap_list gid_idmap;
 	struct glist_head clients;
 };
 
@@ -81,6 +83,8 @@ enum client_ha_proxy_protocol_type {
 struct exportlist_client_entry {
 	struct base_client_entry client_entry;
 	struct export_perms client_perms; /*< Available mount options */
+	struct export_idmap_list uid_idmap;
+	struct export_idmap_list gid_idmap;
 	enum client_ha_proxy_protocol_type ha_proxy_protocol_type;
 };
 
@@ -212,7 +216,7 @@ struct exportlist_client_entry {
 						    altgrp in AUTH_SYS creds */
 #define EXPORT_OPTION_NO_READDIR_PLUS 0x80000000 /*< Disallow readdir plus */
 
-#define EXPORT_OPTION_PERM_UNUSED 0x08860000
+#define EXPORT_OPTION_PERM_UNUSED 0x00000000
 
 #define READ_ACCESS_CHECK_POLICY_PRE (1 << 0)
 #define READ_ACCESS_CHECK_POLICY_POST (1 << 1)

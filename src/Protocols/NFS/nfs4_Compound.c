@@ -1561,6 +1561,9 @@ void compound_data_Free(compound_data_t *data)
 		data->saved_pnfs_ds = NULL;
 	}
 
+	export_idmap_list_cleanup(&data->saved_export_uid_idmap);
+	export_idmap_list_cleanup(&data->saved_export_gid_idmap);
+
 	if (data->currentFH.nfs_fh4_val != NULL)
 		gsh_free(data->currentFH.nfs_fh4_val);
 

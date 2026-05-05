@@ -11,6 +11,7 @@
 #include "fsal.h"
 #include "nfs_fh.h"
 #include "fsal_convert.h"
+#include "nfs_creds.h"
 
 static struct nfs_request_lookahead dummy_lookahead = { .flags = 0,
 							.read = 0,
@@ -274,8 +275,8 @@ bool xdr_fattr3(XDR *xdrs, fattr3 *objp)
 		mode = fsal2unix_mode(objp->mode);
 		rdev.specdata1 = objp->rawdev.major;
 		rdev.specdata2 = objp->rawdev.minor;
-		uid = objp->owner;
-		gid = objp->group;
+		uid = export_idmap_uid(objp->owner, true);
+		gid = export_idmap_gid(objp->group, true);
 		atime.tv_sec = objp->atime.tv_sec;
 		atime.tv_nsec = objp->atime.tv_nsec;
 		mtime.tv_sec = objp->mtime.tv_sec;

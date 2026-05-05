@@ -347,6 +347,10 @@ struct compound_data {
 	struct fsal_pnfs_ds *saved_pnfs_ds; /*< DS related to the savedFH */
 	struct export_perms saved_export_perms; /*< Permissions for export for
 					       savedFH */
+	struct export_idmap_list saved_export_uid_idmap; /*< UID idmap for
+							  savedFH */
+	struct export_idmap_list saved_export_gid_idmap; /*< GID idmap for
+							  savedFH */
 	struct svc_req *req; /*< RPC Request related to the compound */
 	struct timespec op_start_time;
 	nfs_argop4 *argarray;

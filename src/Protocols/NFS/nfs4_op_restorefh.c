@@ -40,6 +40,7 @@
 #include "nfs_proto_functions.h"
 #include "nfs_proto_tools.h"
 #include "nfs_file_handle.h"
+#include "nfs_creds.h"
 #include "export_mgr.h"
 #include "pnfs_utils.h"
 
@@ -123,6 +124,10 @@ enum nfs_req_result nfs4_op_restorefh(struct nfs_argop4 *op,
 	 */
 	set_op_context_export(data->saved_export);
 	op_ctx->export_perms = data->saved_export_perms;
+	(void)export_idmap_list_deep_copy(&op_ctx->export_uid_idmap,
+					  &data->saved_export_uid_idmap);
+	(void)export_idmap_list_deep_copy(&op_ctx->export_gid_idmap,
+					  &data->saved_export_gid_idmap);
 
 	/* If saved_pnfs_ds is present, get an additional reference and restore
 	 * it.

@@ -77,8 +77,211 @@ uint32_t root_op_export_set =
 	EXPORT_OPTION_AUTH_TYPES | EXPORT_OPTION_PROTOCOLS |
 	EXPORT_OPTION_TRANSPORTS;
 
+void export_idmap_list_cleanup(struct export_idmap_list *list)
+{
+	if (list->pairs != NULL)
+		gsh_free(list->pairs);
+
+	list->pairs = NULL;
+	list->count = 0;
+}
+
+bool export_idmap_list_append(struct export_idmap_list *list, uint32_t server,
+			      uint32_t client)
+{
+	struct export_idmap_pair *pairs;
+
+	pairs = gsh_realloc(list->pairs,
+			    (list->count + 1) * sizeof(*list->pairs));
+	if (pairs == NULL)
+		return false;
+
+	list->pairs = pairs;
+	list->pairs[list->count].server = server;
+	list->pairs[list->count].client = client;
+	list->count++;
+	return true;
+}
+
+bool export_idmap_list_deep_copy(struct export_idmap_list *dest,
+				 const struct export_idmap_list *src)
+{
+	export_idmap_list_cleanup(dest);
+
+	if (src == NULL || src->count == 0)
+		return true;
+
+	dest->pairs = gsh_malloc(src->count * sizeof(*dest->pairs));
+	memcpy(dest->pairs, src->pairs, src->count * sizeof(*dest->pairs));
+	dest->count = src->count;
+	return true;
+}
+
+bool export_idmap_lists_equal(const struct export_idmap_list *left,
+			      const struct export_idmap_list *right)
+{
+	if (left->count != right->count)
+		return false;
+
+	if (left->count == 0)
+		return true;
+
+	return memcmp(left->pairs, right->pairs,
+		      left->count * sizeof(*left->pairs)) == 0;
+}
+
+bool export_idmap_list_validate(const char *scope, const char *kind_name,
+				const struct export_idmap_list *list,
+				struct config_error_type *err_type)
+{
+	uint32_t i;
+	uint32_t j;
+	bool ok = true;
+
+	for (i = 0; i < list->count; i++) {
+		for (j = i + 1; j < list->count; j++) {
+			if (list->pairs[i].server == list->pairs[j].server) {
+				LogCrit(COMPONENT_CONFIG,
+					"%s has duplicate %s server id %u",
+					scope, kind_name, list->pairs[i].server);
+				err_type->invalid = true;
+				ok = false;
+			}
+
+			if (list->pairs[i].client == list->pairs[j].client) {
+				LogCrit(COMPONENT_CONFIG,
+					"%s has duplicate %s client id %u",
+					scope, kind_name, list->pairs[i].client);
+				err_type->invalid = true;
+				ok = false;
+			}
+		}
+	}
+
+	return ok;
+}
+
+void export_idmap_list_assign_effective(
+	struct export_idmap_list *effective,
+	const struct export_idmap_list *override,
+	const struct export_idmap_list *base)
+{
+	if (override != NULL && override->count != 0)
+		(void)export_idmap_list_deep_copy(effective, override);
+	else if (base != NULL)
+		(void)export_idmap_list_deep_copy(effective, base);
+	else
+		export_idmap_list_cleanup(effective);
+}
+
+static uint32_t export_idmap_lookup(const struct export_idmap_list *list,
+				    uint32_t id, bool to_client)
+{
+	uint32_t i;
+
+	for (i = 0; i < list->count; i++) {
+		if (to_client) {
+			if (list->pairs[i].server == id)
+				return list->pairs[i].client;
+		} else if (list->pairs[i].client == id) {
+			return list->pairs[i].server;
+		}
+	}
+
+	return id;
+}
+
+uid_t export_idmap_uid(uid_t uid, bool to_client)
+{
+	return (uid_t)export_idmap_lookup(&op_ctx->export_uid_idmap, uid,
+					  to_client);
+}
+
+gid_t export_idmap_gid(gid_t gid, bool to_client)
+{
+	return (gid_t)export_idmap_lookup(&op_ctx->export_gid_idmap, gid,
+					  to_client);
+}
+
+void apply_export_idmapping_to_attrs(struct fsal_attrlist *attrs, bool to_client)
+{
+	if ((attrs->valid_mask & ATTR_OWNER) != 0)
+		attrs->owner = export_idmap_uid(attrs->owner, to_client);
+
+	if ((attrs->valid_mask & ATTR_GROUP) != 0)
+		attrs->group = export_idmap_gid(attrs->group, to_client);
+}
+
+void apply_export_idmapping_to_creds(struct user_cred *creds)
+{
+	unsigned int i;
+	gid_t **garray_copy;
+	bool need_copy = false;
+
+	if ((op_ctx->cred_flags & (CREDS_ANON | UID_SQUASHED)) == 0)
+		creds->caller_uid =
+			export_idmap_uid(creds->caller_uid, false);
+
+	if ((op_ctx->cred_flags & GID_SQUASHED) == 0)
+		creds->caller_gid =
+			export_idmap_gid(creds->caller_gid, false);
+
+	if (op_ctx->export_gid_idmap.count == 0 || creds->caller_glen == 0 ||
+	    creds->caller_garray == NULL)
+		return;
+
+	garray_copy = (op_ctx->cred_flags & MANAGED_GIDS) != 0
+			      ? &op_ctx->managed_garray_copy
+			      : &op_ctx->caller_garray_copy;
+
+	for (i = 0; i < creds->caller_glen; i++) {
+		bool skip_squashed = false;
+
+		if ((op_ctx->cred_flags & GARRAY_SQUASHED) != 0 &&
+		    op_ctx->original_creds.caller_garray != NULL &&
+		    i < op_ctx->original_creds.caller_glen &&
+		    op_ctx->original_creds.caller_garray[i] == 0)
+			skip_squashed = true;
+
+		if (!skip_squashed &&
+		    export_idmap_gid(creds->caller_garray[i], false) !=
+			    creds->caller_garray[i]) {
+			need_copy = true;
+			break;
+		}
+	}
+
+	if (!need_copy)
+		return;
+
+	if (*garray_copy == NULL) {
+		*garray_copy = gsh_malloc(creds->caller_glen * sizeof(gid_t));
+		memcpy(*garray_copy, creds->caller_garray,
+		       creds->caller_glen * sizeof(gid_t));
+	}
+
+	for (i = 0; i < creds->caller_glen; i++) {
+		bool skip_squashed = false;
+
+		if ((op_ctx->cred_flags & GARRAY_SQUASHED) != 0 &&
+		    op_ctx->original_creds.caller_garray != NULL &&
+		    i < op_ctx->original_creds.caller_glen &&
+		    op_ctx->original_creds.caller_garray[i] == 0)
+			skip_squashed = true;
+
+		if (!skip_squashed)
+			(*garray_copy)[i] =
+				export_idmap_gid((*garray_copy)[i], false);
+	}
+
+	creds->caller_garray = *garray_copy;
+}
+
 void squash_setattr(struct fsal_attrlist *attr)
 {
+	bool owner_squashed = false;
+	bool group_squashed = false;
+
 	if (attr->valid_mask & ATTR_OWNER &&
 	    op_ctx->export_perms.anonymous_uid != 0) {
 		if (op_ctx->export_perms.options & EXPORT_OPTION_ALL_ANONYMOUS)
@@ -90,6 +293,12 @@ void squash_setattr(struct fsal_attrlist *attr)
 			 (attr->owner == 0) &&
 			 ((op_ctx->cred_flags & UID_SQUASHED) != 0))
 			attr->owner = op_ctx->export_perms.anonymous_uid;
+
+		if (attr->owner == op_ctx->export_perms.anonymous_uid &&
+		    ((op_ctx->export_perms.options & EXPORT_OPTION_ALL_ANONYMOUS) !=
+			     0 ||
+		     ((op_ctx->cred_flags & UID_SQUASHED) != 0)))
+			owner_squashed = true;
 	}
 
 	if (attr->valid_mask & ATTR_GROUP &&
@@ -110,7 +319,20 @@ void squash_setattr(struct fsal_attrlist *attr)
 			 ((op_ctx->cred_flags &
 			   (GID_SQUASHED | GARRAY_SQUASHED)) != 0))
 			attr->group = op_ctx->export_perms.anonymous_gid;
+
+		if (attr->group == op_ctx->export_perms.anonymous_gid &&
+		    ((op_ctx->export_perms.options & EXPORT_OPTION_ALL_ANONYMOUS) !=
+			     0 ||
+		     ((op_ctx->cred_flags &
+		       (GID_SQUASHED | GARRAY_SQUASHED)) != 0)))
+			group_squashed = true;
 	}
+
+	if ((attr->valid_mask & ATTR_OWNER) != 0 && !owner_squashed)
+		attr->owner = export_idmap_uid(attr->owner, false);
+
+	if ((attr->valid_mask & ATTR_GROUP) != 0 && !group_squashed)
+		attr->group = export_idmap_gid(attr->group, false);
 }
 
 /**
@@ -263,7 +485,7 @@ static void set_extended_groups(void)
 	}
 
 	/* Fetch the group data */
-	if (!uid2grp(op_ctx->original_creds.caller_uid,
+	if (!uid2grp(export_idmap_uid(op_ctx->original_creds.caller_uid, false),
 		     &op_ctx->caller_gdata)) {
 		LogInfo(COMPONENT_DISPATCH,
 			"Attempt to fetch managed_gids for uid: %d failed",
@@ -319,7 +541,8 @@ static void rpcsec_gss_fetch_managed_groups(char *principal)
 		return;
 
 	if (nfs_param.nfsv4_param.use_getpwnam) {
-		if (!uid2grp(op_ctx->original_creds.caller_uid,
+		if (!uid2grp(export_idmap_uid(op_ctx->original_creds.caller_uid,
+						      false),
 			     &op_ctx->caller_gdata)) {
 			LogInfo(COMPONENT_DISPATCH,
 				"Attempt to fetch managed groups failed");
@@ -600,6 +823,7 @@ nfsstat4 nfs_req_creds(struct svc_req *req)
 
 	set_extended_groups();
 	squash_creds(auth_label);
+	apply_export_idmapping_to_creds(&op_ctx->creds);
 
 	LogMidDebugAlt(
 		COMPONENT_DISPATCH, COMPONENT_EXPORT,
